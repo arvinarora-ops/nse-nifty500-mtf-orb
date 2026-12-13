@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <meta name="description" content="Auto-updating Nifty 500 MTF (15m, 1H, 4H) + 15m ORB + EMA 9/21 + Volume Order Flow & Buyer/Seller % Trading Dashboard." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310b981'/%3E%3Cpath d='M6 22l7-7 4 4 9-9m0 0h-6m6 0v6' fill='none' stroke='%2304131c' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>NIFTY 500 MTF + 15m ORB • Live Order-Flow & EMA 9/21 Engine</title>
   <style>
     :root {
@@ -72,12 +73,12 @@
     }
 
     .app-shell {
-      max-width: 1640px;
+      max-width: 1860px;
       margin: 0 auto;
-      padding: 16px 18px 40px;
+      padding: 14px 16px 36px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 13px;
     }
 
     /* Header */
@@ -597,10 +598,10 @@
 
     table.data-table {
       width: 100%;
-      min-inline-size: 1360px;
+      min-inline-size: 1260px;
       border-collapse: separate;
       border-spacing: 0;
-      font-size: 12.5px;
+      font-size: 12px;
     }
 
     table.data-table caption {
@@ -617,13 +618,13 @@
 
     table.data-table th {
       text-align: left;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.03em;
       color: var(--text-secondary);
       border-bottom: 1px solid var(--border-strong);
-      padding: 11px 10px;
+      padding: 10px 7px;
       white-space: nowrap;
       vertical-align: middle;
     }
@@ -642,8 +643,8 @@
 
     button.sort-btn {
       width: 100%;
-      min-height: 38px;
-      padding: 10px 10px;
+      min-height: 36px;
+      padding: 9px 7px;
       background: transparent;
       border: 0;
       color: inherit;
@@ -653,7 +654,7 @@
       display: inline-flex;
       align-items: center;
       justify-content: flex-start;
-      gap: 5px;
+      gap: 4px;
       cursor: pointer;
       text-align: left;
     }
@@ -691,7 +692,7 @@
       background: var(--bg-surface);
       border-right: 1px solid var(--border-subtle);
       border-bottom: 1px solid var(--border-subtle);
-      padding: 10px 10px;
+      padding: 9px 7px;
       font-weight: 600;
       text-transform: none;
       letter-spacing: normal;
@@ -699,7 +700,7 @@
     }
 
     table.data-table tbody td {
-      padding: 10px 10px;
+      padding: 9px 7px;
       border-bottom: 1px solid var(--border-subtle);
       vertical-align: middle;
       white-space: nowrap;
@@ -708,17 +709,17 @@
     .sym-cell {
       display: flex;
       align-items: center;
-      gap: 8px;
-      min-width: 158px;
+      gap: 6px;
+      min-width: 132px;
     }
 
     .star-btn {
-      width: 24px;
-      height: 24px;
+      width: 22px;
+      height: 22px;
       border: 0;
       background: transparent;
       color: var(--text-muted);
-      font-size: 14px;
+      font-size: 13px;
       cursor: pointer;
       display: grid;
       place-items: center;
@@ -730,15 +731,15 @@
 
     .sym-name {
       font-weight: 750;
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--text-primary);
       letter-spacing: 0.01em;
     }
 
     .sym-sector {
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--text-muted);
-      max-width: 130px;
+      max-width: 112px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
@@ -748,9 +749,9 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 2px 7px;
-      border-radius: 6px;
-      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
       font-weight: 700;
       line-height: 1.35;
       border: 1px solid transparent;
@@ -766,14 +767,14 @@
       display: flex;
       flex-direction: column;
       gap: 3px;
-      min-width: 126px;
+      min-width: 114px;
     }
 
     .ema-vals {
       display: flex;
       align-items: center;
-      gap: 6px;
-      font-size: 11.5px;
+      gap: 5px;
+      font-size: 11px;
     }
 
     .ema-9 { color: var(--amber); font-weight: 650; }
@@ -782,23 +783,23 @@
     .mtf-stack {
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      min-width: 168px;
+      gap: 3px;
+      min-width: 148px;
     }
 
     .mtf-pills {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
     }
 
     .tf-pill {
       display: inline-flex;
       align-items: center;
-      gap: 3px;
-      padding: 2px 6px;
+      gap: 2px;
+      padding: 2px 5px;
       border-radius: 5px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       font-family: var(--font-mono);
     }
@@ -808,22 +809,22 @@
     .tf-neut { background: rgba(148, 163, 184, 0.12); color: var(--text-secondary); border: 1px solid rgba(148, 163, 184, 0.22); }
 
     .mtf-sub {
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--text-muted);
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
     }
 
     .orb-cell {
       display: flex;
       flex-direction: column;
       gap: 3px;
-      min-width: 146px;
+      min-width: 130px;
     }
 
     .sub-line {
-      font-size: 11px;
+      font-size: 10.5px;
       color: var(--text-muted);
     }
 
@@ -831,22 +832,22 @@
       display: flex;
       flex-direction: column;
       gap: 2px;
-      min-width: 138px;
+      min-width: 120px;
     }
 
     .flow-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      font-size: 11.5px;
+      gap: 6px;
+      font-size: 11px;
     }
 
     .pct-cell {
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      min-width: 144px;
+      gap: 3px;
+      min-width: 124px;
     }
 
     .pct-header {
@@ -1994,6 +1995,12 @@
 
       state.sortKey = key;
       state.sortDir = nextDir;
+      const sortSel = document.getElementById("sortSelect");
+      if (sortSel) {
+        const candidate = `${key}:${nextDir}`;
+        const hasOpt = Array.from(sortSel.options).some((o) => o.value === candidate);
+        if (hasOpt) sortSel.value = candidate;
+      }
 
       const idx = th.cellIndex;
       const rows = Array.from(tbody.rows).filter((r) => r.cells.length > 1);
@@ -2218,14 +2225,22 @@
       drawLine(6, "#f59e0b"); // EMA 9
       drawLine(7, "#38bdf8"); // EMA 21
 
-      // X-axis timestamps
+      // X-axis timestamps (clamped alignment at left/right edges so labels never clip)
       ctx.fillStyle = "#64748b";
       ctx.font = "10.5px ui-monospace, monospace";
-      ctx.textAlign = "center";
       const labelStep = Math.max(1, Math.floor(bars.length / 5));
       for (let i = 0; i < bars.length; i += labelStep) {
         const x = pad.left + stepX * i + stepX / 2;
-        ctx.fillText(bars[i][0], x, H - 7);
+        if (i === 0) {
+          ctx.textAlign = "left";
+          ctx.fillText(bars[i][0], pad.left, H - 7);
+        } else if (i + labelStep >= bars.length) {
+          ctx.textAlign = "right";
+          ctx.fillText(bars[i][0], W - pad.right, H - 7);
+        } else {
+          ctx.textAlign = "center";
+          ctx.fillText(bars[i][0], x, H - 7);
+        }
       }
 
       // Hover crosshair + tooltip readout
