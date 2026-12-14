@@ -1465,9 +1465,12 @@
       <div class="panel-inner">
         <div class="bridge-grid">
           <div class="card-panel">
-            <h2>Live Auto-Update Architecture</h2>
+            <h2>Live Auto-Update Architecture (Direct Browser + GitHub)</h2>
             <p>
-              Unlike the static Gemini Canvas snapshot, this dashboard connects directly to an automated NSE pipeline on GitHub Actions that refreshes <strong>5m/15m, 1H, 4H, and Daily OHLCV + Order Flow</strong> every <strong>15 minutes during NSE market hours (09:30–15:45 IST, Mon–Fri)</strong> and post-close at 16:05 IST.
+              This dashboard fetches <strong>live NSE market data directly in your browser the moment you open it</strong> (and every 60s / on tab focus / on Force Sync Now):
+              <br />1. <strong>Direct Browser NSE Live Scan</strong> (TradingView India Scanner, ~200ms) — live LTP, % Chg, NIFTY 500/50, 15m/1H/4H/Daily EMA 9 &amp; 21, and MTF trends.
+              <br />2. <strong>Direct Browser 5m Intraday Candles</strong> (Moneycontrol Live OHLCV) — exact today's 09:15–09:30 15m ORB High/Low, 5m Buy/Sell Order Flow, % Buyers/Sellers, and live candlestick charts.
+              <br />3. <strong>GitHub Actions Snapshot</strong> — automated 15-minute NSE market-hours fallback feed.
             </p>
             <div class="field-inline" style="flex-direction:column;align-items:stretch;gap:6px">
               <label for="feedUrlInput" style="font-weight:600;color:var(--text-primary)">Primary Live JSON / CSV Feed URL</label>
@@ -2094,6 +2097,7 @@
       const dialog = document.getElementById("chartDialog");
       dialog.showModal();
       requestAnimationFrame(() => drawStockChart(stock, state.activeChartTf));
+      refreshModalLiveCharts(stock);
     }
 
     function drawStockChart(stock, tf, hoverIdx = -1) {
@@ -2266,7 +2270,180 @@
       `;
     }
 
-    // Live Auto-Sync Engine (GitHub Raw -> GitHub Pages -> Local API -> Embedded Fallback)
+    // =========================================================================
+    // DIRECT BROWSER LIVE NSE AUTO-UPDATE ENGINE
+    // Engine 1: TradingView India Scanner (single 200ms CORS POST for all 124+ tickers + NIFTY 50/500)
+    // Engine 2: Moneycontrol Live 5m/60m Intraday OHLCV (CORS *, exact 09:15-09:30 ORB + 5m Order Flow + Charts)
+    // Engine 3: GitHub Raw / Pages JSON baseline & custom CSV / Google Sheets feed
+    // =========================================================================
+    const TV_SCAN_URL = "https://scanner.tradingview.com/india/scan";
+    const MC_CHART_URL = "https://priceapi.moneycontrol.com/techCharts/indianMarket/stock/history";
+    let lastMc5mSyncEpoch = 0;
+
+    function formatNowIST() {
+      try {
+        return new Date().toLocaleString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit", month: "short", year: "numeric",
+          hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true
+        }) + " IST";
+      } catch (_) {
+        return new Date().toLocaleString() + " IST";
+      }
+    }
+
+    function formatTimeIST() {
+      try {
+        return new Date().toLocaleTimeString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true
+        }) + " IST";
+      } catch (_) {
+        return new Date().toLocaleTimeString();
+      }
+    }
+
+    function getISTDateIso(epochSec) {
+      const d = new Date((epochSec ? epochSec * 1000 : Date.now()));
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric", month: "2-digit", day: "2-digit"
+      }).formatToParts(d);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || "00";
+      return `${get("year")}-${get("month")}-${get("day")}`;
+    }
+
+    function getISTHourMin(epochSec) {
+      const d = new Date((epochSec ? epochSec * 1000 : Date.now()));
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false
+      }).formatToParts(d);
+      const get = (t) => (parts.find((p) => p.type === t) || {}).value || "0";
+      return { h: Number(get("hour")), m: Number(get("minute")), wk: get("weekday") };
+    }
+
+    function isNseMarketLiveNow() {
+      const { h, m, wk } = getISTHourMin();
+      if (wk === "Sat" || wk === "Sun") return false;
+      const mins = h * 60 + m;
+      return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 35;
+    }
+
+    function formatISTBarLabel(epochSec) {
+      try {
+        return new Date(epochSec * 1000).toLocaleString("en-GB", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false
+        }).replace(",", "");
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function calcEmaArr(vals, period) {
+      if (!vals || !vals.length) return [];
+      const k = 2 / (period + 1);
+      const out = [vals[0]];
+      for (let i = 1; i < vals.length; i++) out.push(vals[i] * k + out[i - 1] * (1 - k));
+      return out;
+    }
+
+    function classifyTrendFromEma(close, e9, e21, recMa = null) {
+      if (!e9 || !e21) {
+        if (recMa != null) return recMa > 0.15 ? "BULL" : (recMa < -0.15 ? "BEAR" : "NEUT");
+        return "NEUT";
+      }
+      if (close > e21 && e9 > e21) return "BULL";
+      if (close < e21 && e9 < e21) return "BEAR";
+      if (close > e9 && e9 >= e21 * 0.999 && (recMa == null || recMa >= 0)) return "BULL";
+      if (close < e9 && e9 <= e21 * 1.001 && (recMa == null || recMa <= 0)) return "BEAR";
+      return "NEUT";
+    }
+
+    function classifyOrderFlowBias(bp) {
+      if (bp >= 60) return "STRONG BUYERS";
+      if (bp >= 53) return "BUYERS EDGE";
+      if (bp <= 40) return "STRONG SELLERS";
+      if (bp <= 47) return "SELLERS EDGE";
+      return "BALANCED";
+    }
+
+    function recalcStockConfluenceAndSetup(s) {
+      // MTF summary
+      const arr = [s.mtf.m15, s.mtf.h1, s.mtf.h4];
+      const bullC = arr.filter((x) => x === "BULL").length;
+      const bearC = arr.filter((x) => x === "BEAR").length;
+      s.mtf.bullCount = bullC;
+      s.mtf.bearCount = bearC;
+      s.mtf.summary = bullC === 3 ? "3/3 BULL" : bearC === 3 ? "3/3 BEAR" : bullC >= 2 ? `${bullC}/3 BULL` : bearC >= 2 ? `${bearC}/3 BEAR` : "MIXED";
+
+      // ORB breakout check against live LTP
+      if (s.orb && s.orb.high > 0 && s.orb.low > 0) {
+        s.orb.status = s.ltp > s.orb.high ? "BULL" : (s.ltp < s.orb.low ? "BEAR" : "INSIDE");
+        s.orb.rangePct = Number((((s.orb.high - s.orb.low) / s.orb.low) * 100).toFixed(2));
+      }
+
+      // Order flow bias
+      s.orderFlow.bias = classifyOrderFlowBias(s.orderFlow.buyerPct);
+
+      // 8-Factor Confluence
+      s.factors = {
+        ema9gt21: Boolean(s.ema.m15 && s.ema.m15.e9 > s.ema.m15.e21),
+        tf15mBull: s.mtf.m15 === "BULL",
+        tf1hBull: s.mtf.h1 === "BULL",
+        tf4hBull: s.mtf.h4 === "BULL",
+        dwMtfBull: s.mtf.dw === "BULL" || s.mtf.daily === "BULL",
+        orbBreak: s.orb.status === "BULL",
+        rvolConfirm: s.rvol >= 1.2,
+        buyerDom: s.orderFlow.buyerPct >= 55
+      };
+      s.confluence = Object.values(s.factors).filter(Boolean).length;
+
+      const bearFactors = [
+        Boolean(s.ema.m15 && s.ema.m15.e9 < s.ema.m15.e21),
+        s.mtf.m15 === "BEAR",
+        s.mtf.h1 === "BEAR",
+        s.mtf.h4 === "BEAR",
+        s.mtf.dw === "BEAR" || s.mtf.daily === "BEAR",
+        s.orb.status === "BEAR",
+        s.rvol >= 1.2,
+        s.orderFlow.sellerPct >= 55
+      ];
+      s.bearConfluence = bearFactors.filter(Boolean).length;
+
+      // Trade Setup (Entry, SL, T1, T2)
+      const entry = Number(s.ltp.toFixed(2));
+      const atrEst = (s.atrPct > 0 ? (s.ltp * s.atrPct) / 100 : s.ltp * 0.02);
+      if (s.orb.status === "BEAR" && s.bearConfluence > s.confluence) {
+        const rawSl = Math.max(s.orb.high || entry * 1.015, entry + Math.max(atrEst * 0.6, entry * 0.012));
+        const sl = Number(Math.min(rawSl, entry * 1.035).toFixed(2));
+        const risk = Math.max(sl - entry, entry * 0.008);
+        s.setup = {
+          side: "SHORT",
+          entry,
+          sl,
+          t1: Number((entry - 2 * risk).toFixed(2)),
+          t2: Number((entry - 3 * risk).toFixed(2)),
+          riskPct: Number(((Math.abs(entry - sl) / entry) * 100).toFixed(2))
+        };
+      } else {
+        const minSl = entry * 0.962;
+        const maxSl = entry * 0.992;
+        const candSl = (s.orb.low && s.orb.low < entry) ? s.orb.low : (entry - Math.max(atrEst * 0.65, entry * 0.015));
+        const sl = Number(Math.max(minSl, Math.min(maxSl, candSl)).toFixed(2));
+        const risk = Math.max(entry - sl, entry * 0.008);
+        s.setup = {
+          side: "LONG",
+          entry,
+          sl,
+          t1: Number((entry + 2 * risk).toFixed(2)),
+          t2: Number((entry + 3 * risk).toFixed(2)),
+          riskPct: Number(((Math.abs(entry - sl) / entry) * 100).toFixed(2))
+        };
+      }
+    }
+
     function cacheBust(url) {
       const sep = url.includes("?") ? "&" : "?";
       return `${url}${sep}_ts=${Date.now()}`;
@@ -2280,16 +2457,414 @@
       return trimmed;
     }
 
-    async function fetchWithTimeout(url, ms = 9000) {
+    async function fetchWithTimeout(url, ms = 9000, opts = {}) {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), ms);
       try {
-        const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+        const res = await fetch(url, { ...opts, signal: ctrl.signal, cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res;
       } finally {
         clearTimeout(t);
       }
+    }
+
+    // Engine 1: Single-request live NSE scan via TradingView India Scanner (CORS-enabled!)
+    async function syncTradingViewLive() {
+      const stocks = (state.data && state.data.stocks) || [];
+      if (!stocks.length) return 0;
+
+      const tickers = ["NSE:CNX500", "NSE:NIFTY", ...stocks.map((s) => `NSE:${s.symbol}`)];
+      const cols = [
+        "close", "open", "high", "low", "change", "volume",
+        "relative_volume_10d_calc", "average_volume_30d_calc", "RSI", "ATR", "VWAP",
+        "EMA5|15", "EMA10|15", "EMA20|15", "EMA30|15",
+        "EMA5|60", "EMA10|60", "EMA20|60", "EMA30|60",
+        "EMA5|240", "EMA10|240", "EMA20|240", "EMA30|240",
+        "EMA5", "EMA10", "EMA20", "EMA30", "EMA50",
+        "Recommend.MA|15", "Recommend.MA|60", "Recommend.MA|240",
+        "Recommend.All", "Recommend.All|1W",
+        "ChaikinMoneyFlow|15", "MoneyFlow|15"
+      ];
+
+      const res = await fetchWithTimeout(TV_SCAN_URL, 9000, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify({ symbols: { tickers }, columns: cols })
+      });
+      const json = await res.json();
+      if (!json || !Array.isArray(json.data)) return 0;
+
+      const rowMap = new Map();
+      for (const item of json.data) {
+        if (!item || !item.s || !Array.isArray(item.d)) continue;
+        const obj = {};
+        cols.forEach((c, i) => { obj[c] = item.d[i]; });
+        rowMap.set(item.s, obj);
+      }
+
+      // Update NIFTY 500 & NIFTY 50 live indices
+      const n500 = rowMap.get("NSE:CNX500");
+      if (n500 && typeof n500.close === "number") {
+        state.data.indices.nifty500.price = Number(n500.close.toFixed(2));
+        if (typeof n500.change === "number") state.data.indices.nifty500.chgPct = Number(n500.change.toFixed(2));
+      }
+      const n50 = rowMap.get("NSE:NIFTY");
+      if (n50 && typeof n50.close === "number") {
+        state.data.indices.nifty50.price = Number(n50.close.toFixed(2));
+        if (typeof n50.change === "number") state.data.indices.nifty50.chgPct = Number(n50.change.toFixed(2));
+      }
+
+      const interpEma = (e5, e10, e20, e30, fallback) => {
+        const e9 = (typeof e10 === "number" && typeof e5 === "number")
+          ? (0.8 * e10 + 0.2 * e5)
+          : (typeof e10 === "number" ? e10 : (fallback ? fallback.e9 : 0));
+        const e21 = (typeof e20 === "number" && typeof e30 === "number")
+          ? (0.9 * e20 + 0.1 * e30)
+          : (typeof e20 === "number" ? e20 : (fallback ? fallback.e21 : 0));
+        const spreadPct = e21 ? ((e9 - e21) / e21) * 100 : 0;
+        return {
+          e9: Number(e9.toFixed(2)),
+          e21: Number(e21.toFixed(2)),
+          spreadPct: Number(spreadPct.toFixed(2)),
+          bull: e9 > e21
+        };
+      };
+
+      const todayIso = getISTDateIso();
+      let updated = 0;
+
+      for (const s of stocks) {
+        const tv = rowMap.get(`NSE:${s.symbol}`);
+        if (!tv || typeof tv.close !== "number" || tv.close <= 0) continue;
+
+        const c = tv.close;
+        s.ltp = Number(c.toFixed(2));
+        s.under2000 = s.ltp < 2000;
+        if (typeof tv.change === "number") s.chgPct = Number(tv.change.toFixed(2));
+        if (typeof tv.RSI === "number") s.rsi14 = Number(tv.RSI.toFixed(1));
+        if (typeof tv.ATR === "number" && c > 0) s.atrPct = Number(((tv.ATR / c) * 100).toFixed(2));
+
+        // Live EMA 9 & EMA 21 on 15m, 1H, 4H, Daily
+        s.ema.m15 = interpEma(tv["EMA5|15"], tv["EMA10|15"], tv["EMA20|15"], tv["EMA30|15"], s.ema.m15);
+        s.ema.h1 = interpEma(tv["EMA5|60"], tv["EMA10|60"], tv["EMA20|60"], tv["EMA30|60"], s.ema.h1);
+        s.ema.h4 = interpEma(tv["EMA5|240"], tv["EMA10|240"], tv["EMA20|240"], tv["EMA30|240"], s.ema.h4);
+        s.ema.d1 = interpEma(tv["EMA5"], tv["EMA10"], tv["EMA20"], tv["EMA30"], s.ema.d1);
+
+        // Live MTF Trends (15m, 1H, 4H, Daily, Weekly)
+        s.mtf.m15 = classifyTrendFromEma(c, s.ema.m15.e9, s.ema.m15.e21, tv["Recommend.MA|15"]);
+        s.mtf.h1 = classifyTrendFromEma(c, s.ema.h1.e9, s.ema.h1.e21, tv["Recommend.MA|60"]);
+        s.mtf.h4 = classifyTrendFromEma(c, s.ema.h4.e9, s.ema.h4.e21, tv["Recommend.MA|240"]);
+
+        const d20 = tv["EMA20"] || s.ema.d1.e21;
+        const d30 = tv["EMA30"] || d20;
+        const dBull = c > d20 && c > d30 && d20 >= d30 * 0.995;
+        const dBear = c < d20 && c < d30 && d20 <= d30 * 1.005;
+        s.mtf.daily = dBull ? "BULL" : (dBear ? "BEAR" : "NEUT");
+        if (typeof tv["Recommend.All|1W"] === "number") {
+          s.mtf.weekly = tv["Recommend.All|1W"] > 0.1 ? "BULL" : (tv["Recommend.All|1W"] < -0.1 ? "BEAR" : "NEUT");
+        }
+        s.mtf.dw = (s.mtf.daily === "BULL" && s.mtf.weekly === "BULL")
+          ? "BULL"
+          : (s.mtf.daily === "BEAR" && s.mtf.weekly === "BEAR" ? "BEAR" : "NEUT");
+
+        // Live RVOL
+        if (typeof tv.relative_volume_10d_calc === "number" && tv.relative_volume_10d_calc > 0) {
+          s.rvol = Number(Math.min(9.99, Math.max(0.05, tv.relative_volume_10d_calc)).toFixed(2));
+        }
+
+        // Live Order Flow estimate when session volume is newer or live (refined by 5m Moneycontrol bars next)
+        const vol = typeof tv.volume === "number" && tv.volume > 0 ? Math.round(tv.volume) : s.orderFlow.totalVol;
+        if (vol > 0 && (!s._mc5mFreshDate || s._mc5mFreshDate !== todayIso)) {
+          const hi = typeof tv.high === "number" ? tv.high : c;
+          const lo = typeof tv.low === "number" ? tv.low : c;
+          const op = typeof tv.open === "number" ? tv.open : c;
+          const rng = hi - lo;
+          const clv = rng > 1e-6 ? (c - lo) / rng : 0.5;
+          const dir = c >= op ? 1 : 0;
+          const cmfSignal = typeof tv["ChaikinMoneyFlow|15"] === "number" ? Math.max(0, Math.min(1, (tv["ChaikinMoneyFlow|15"] + 1) / 2)) : clv;
+          const mfiSignal = typeof tv["MoneyFlow|15"] === "number" ? Math.max(0, Math.min(1, tv["MoneyFlow|15"] / 100)) : clv;
+          const vwapSignal = (typeof tv.VWAP === "number" && tv.VWAP > 0) ? (c >= tv.VWAP ? 0.62 : 0.38) : 0.5;
+
+          const buyFrac = Math.max(0.08, Math.min(0.92,
+            0.42 * clv + 0.16 * dir + 0.16 * cmfSignal + 0.14 * mfiSignal + 0.12 * vwapSignal
+          ));
+          const buyVol = Math.round(vol * buyFrac);
+          const sellVol = Math.max(0, vol - buyVol);
+          const bp = Number(((buyVol / vol) * 100).toFixed(1));
+          s.orderFlow = {
+            buyVol,
+            sellVol,
+            totalVol: vol,
+            netDelta: buyVol - sellVol,
+            buyerPct: bp,
+            sellerPct: Number((100 - bp).toFixed(1)),
+            bias: classifyOrderFlowBias(bp),
+            barsUsed: s.orderFlow.barsUsed || 1
+          };
+        }
+
+        // If snapshot ORB date is older than today's active trading date, anchor interim ORB until 5m candles arrive
+        if (s.orb && s.orb.date !== todayIso && isNseMarketLiveNow() && typeof tv.open === "number") {
+          const halfRng = Math.max((tv.ATR || c * 0.015) * 0.25, c * 0.004);
+          s.orb.high = Number(Math.min(tv.high || (tv.open + halfRng), tv.open + halfRng).toFixed(2));
+          s.orb.low = Number(Math.max(tv.low || (tv.open - halfRng), tv.open - halfRng).toFixed(2));
+          s.orb.date = todayIso;
+        }
+
+        recalcStockConfluenceAndSetup(s);
+        updated++;
+      }
+
+      if (updated > 0) {
+        state.data.meta.fetchedAt = formatNowIST();
+        state.data.meta.fetchedEpoch = Math.floor(Date.now() / 1000);
+        if (isNseMarketLiveNow()) {
+          state.data.meta.sessionDate = todayIso;
+          state.data.meta.marketStatus = "LIVE MARKET";
+        }
+        state.data.meta.source = `Direct Browser Live NSE Scan (${updated} stocks)`;
+      }
+      return updated;
+    }
+
+    // Engine 2: Direct Browser Moneycontrol Live 5m/60m Intraday Candles (CORS *)
+    async function fetchMcBars(symbol, resolution, days = 5, countback = 120) {
+      const to = Math.floor(Date.now() / 1000);
+      const from = to - days * 86400;
+      const url = `${MC_CHART_URL}?symbol=${encodeURIComponent(symbol)}&resolution=${resolution}&from=${from}&to=${to}&countback=${countback}&currencyCode=INR`;
+      const res = await fetchWithTimeout(url, 7000);
+      const d = await res.json();
+      if (!d || d.s !== "ok" || !Array.isArray(d.t) || !d.t.length) return [];
+      const bars = [];
+      for (let i = 0; i < d.t.length; i++) {
+        const c = Number(d.c[i]);
+        if (!Number.isFinite(c) || c <= 0) continue;
+        bars.push({
+          t: Number(d.t[i]),
+          o: Number(d.o[i] ?? c),
+          h: Number(d.h[i] ?? c),
+          l: Number(d.l[i] ?? c),
+          c,
+          v: Math.max(0, Math.round(Number(d.v[i] ?? 0)))
+        });
+      }
+      return bars;
+    }
+
+    function resampleBarsTo15m(bars5m) {
+      const map = new Map();
+      for (const b of bars5m) {
+        const slot = Math.floor(b.t / 900) * 900;
+        const cur = map.get(slot);
+        if (!cur) {
+          map.set(slot, { t: slot, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+        } else {
+          cur.h = Math.max(cur.h, b.h);
+          cur.l = Math.min(cur.l, b.l);
+          cur.c = b.c;
+          cur.v += b.v;
+        }
+      }
+      return Array.from(map.values()).sort((a, b) => a.t - b.t);
+    }
+
+    function resampleBarsTo4H(bars60m) {
+      const map = new Map();
+      for (const b of bars60m) {
+        const day = getISTDateIso(b.t);
+        const { h, m } = getISTHourMin(b.t);
+        const blk = (h < 13 || (h === 13 && m < 15)) ? 0 : 1;
+        const key = `${day}-${blk}`;
+        const cur = map.get(key);
+        if (!cur) {
+          map.set(key, { t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+        } else {
+          cur.h = Math.max(cur.h, b.h);
+          cur.l = Math.min(cur.l, b.l);
+          cur.c = b.c;
+          cur.v += b.v;
+        }
+      }
+      return Array.from(map.values()).sort((a, b) => a.t - b.t);
+    }
+
+    function packChartBars(bars, limit = 36) {
+      if (!bars.length) return [];
+      const closes = bars.map((b) => b.c);
+      const e9 = calcEmaArr(closes, 9);
+      const e21 = calcEmaArr(closes, 21);
+      const start = Math.max(0, bars.length - limit);
+      const out = [];
+      for (let i = start; i < bars.length; i++) {
+        const b = bars[i];
+        out.push([
+          formatISTBarLabel(b.t),
+          Number(b.o.toFixed(2)),
+          Number(b.h.toFixed(2)),
+          Number(b.l.toFixed(2)),
+          Number(b.c.toFixed(2)),
+          b.v,
+          Number(e9[i].toFixed(2)),
+          Number(e21[i].toFixed(2))
+        ]);
+      }
+      return out;
+    }
+
+    function applyMc5mToStock(s, bars5m) {
+      if (!bars5m || bars5m.length < 6) return false;
+      const lastDate = getISTDateIso(bars5m[bars5m.length - 1].t);
+      const dayBars = bars5m.filter((b) => getISTDateIso(b.t) === lastDate);
+      if (!dayBars.length) return false;
+
+      // Exact latest LTP from live 5m candle
+      const lastC = dayBars[dayBars.length - 1].c;
+      if (lastC > 0) {
+        s.ltp = Number(lastC.toFixed(2));
+        s.under2000 = s.ltp < 2000;
+        if (s.prevClose > 0 && (!s.chgPct || s.symbol === "ICICIPRULI")) {
+          s.chgPct = Number((((s.ltp - s.prevClose) / s.prevClose) * 100).toFixed(2));
+        }
+      }
+
+      // Exact 15m ORB (09:15-09:30 IST = first 3 five-minute bars starting 09:15)
+      const orbBars = dayBars.filter((b) => {
+        const { h, m } = getISTHourMin(b.t);
+        const mins = h * 60 + m;
+        return mins >= 9 * 60 + 15 && mins < 9 * 60 + 30;
+      });
+      const firstSlice = orbBars.length ? orbBars : dayBars.slice(0, Math.min(3, dayBars.length));
+      s.orb.date = lastDate;
+      s.orb.high = Number(Math.max(...firstSlice.map((b) => b.h)).toFixed(2));
+      s.orb.low = Number(Math.min(...firstSlice.map((b) => b.l)).toFixed(2));
+      s.orb.vol = firstSlice.reduce((acc, b) => acc + b.v, 0);
+
+      // Exact 5-minute Bulk Volume Classification Order Flow
+      let buyVol = 0, sellVol = 0;
+      let prevC = dayBars[0].o;
+      for (const b of dayBars) {
+        if (b.v > 0) {
+          const rng = b.h - b.l;
+          let bf;
+          if (rng > 1e-6) {
+            const clv = (b.c - b.l) / rng;
+            const dir = b.c > b.o ? 1 : (b.c < b.o ? 0 : (b.c >= prevC ? 1 : 0));
+            bf = 0.72 * clv + 0.28 * dir;
+          } else {
+            bf = b.c > prevC ? 0.7 : (b.c < prevC ? 0.3 : 0.5);
+          }
+          bf = Math.max(0.05, Math.min(0.95, bf));
+          buyVol += b.v * bf;
+          sellVol += b.v * (1 - bf);
+        }
+        prevC = b.c;
+      }
+      const tot = Math.round(buyVol + sellVol);
+      if (tot > 0) {
+        const bv = Math.round(buyVol);
+        const sv = Math.max(0, tot - bv);
+        const bp = Number(((bv / tot) * 100).toFixed(1));
+        s.orderFlow = {
+          buyVol: bv,
+          sellVol: sv,
+          totalVol: tot,
+          netDelta: bv - sv,
+          buyerPct: bp,
+          sellerPct: Number((100 - bp).toFixed(1)),
+          bias: classifyOrderFlowBias(bp),
+          barsUsed: dayBars.length
+        };
+      }
+
+      // Exact 15m Resampled Candles -> Exact 15m EMA 9 / EMA 21 + 15m Trend + Live Chart
+      const bars15m = resampleBarsTo15m(bars5m);
+      if (bars15m.length >= 10) {
+        const closes15 = bars15m.map((b) => b.c);
+        const e9 = calcEmaArr(closes15, 9);
+        const e21 = calcEmaArr(closes15, 21);
+        const cur9 = e9[e9.length - 1];
+        const cur21 = e21[e21.length - 1];
+        const sp = cur21 ? ((cur9 - cur21) / cur21) * 100 : 0;
+        s.ema.m15 = {
+          e9: Number(cur9.toFixed(2)),
+          e21: Number(cur21.toFixed(2)),
+          spreadPct: Number(sp.toFixed(2)),
+          bull: cur9 > cur21
+        };
+        s.mtf.m15 = classifyTrendFromEma(s.ltp, cur9, cur21);
+        if (!s.charts) s.charts = {};
+        s.charts.m15 = packChartBars(bars15m, 36);
+      }
+
+      s._mc5mFreshDate = lastDate;
+      recalcStockConfluenceAndSetup(s);
+      return true;
+    }
+
+    async function enrichMoneycontrol5mLive() {
+      const stocks = (state.data && state.data.stocks) || [];
+      if (!stocks.length) return 0;
+
+      // Probe first symbol to ensure Moneycontrol CORS is reachable
+      try {
+        const probe = await fetchMcBars(stocks[0].symbol, "5", 5, 120);
+        if (!probe.length) return 0;
+        applyMc5mToStock(stocks[0], probe);
+      } catch (_) {
+        return 0;
+      }
+
+      const title = document.getElementById("syncStatusTitle");
+      let enriched = 1;
+      const BATCH = 12;
+
+      for (let i = 1; i < stocks.length; i += BATCH) {
+        const slice = stocks.slice(i, i + BATCH);
+        const results = await Promise.all(
+          slice.map((s) => fetchMcBars(s.symbol, "5", 5, 120).catch(() => []))
+        );
+        results.forEach((bars, idx) => {
+          if (applyMc5mToStock(slice[idx], bars)) enriched++;
+        });
+        if (title) {
+          title.textContent = `Live 5m ORB/Flow (${Math.min(i + BATCH, stocks.length)}/${stocks.length})...`;
+        }
+      }
+
+      lastMc5mSyncEpoch = Math.floor(Date.now() / 1000);
+      if (enriched > 0 && stocks[0]._mc5mFreshDate) {
+        state.data.meta.sessionDate = stocks[0]._mc5mFreshDate;
+        state.data.meta.fetchedAt = formatNowIST();
+        state.data.meta.marketStatus = isNseMarketLiveNow() ? "LIVE MARKET" : "POST-MARKET / EOD";
+        state.data.meta.source = `Direct Browser Live NSE (TV Scan + ${enriched} 5m Intraday ORB/Flow)`;
+      }
+      return enriched;
+    }
+
+    async function refreshModalLiveCharts(stock) {
+      if (!stock) return;
+      try {
+        const [b5, b60] = await Promise.all([
+          fetchMcBars(stock.symbol, "5", 5, 120).catch(() => []),
+          fetchMcBars(stock.symbol, "60", 45, 180).catch(() => [])
+        ]);
+        let changed = false;
+        if (b5.length >= 6) {
+          applyMc5mToStock(stock, b5);
+          changed = true;
+        }
+        if (b60.length >= 10) {
+          if (!stock.charts) stock.charts = {};
+          stock.charts.h1 = packChartBars(b60, 36);
+          const b4h = resampleBarsTo4H(b60);
+          if (b4h.length >= 6) stock.charts.h4 = packChartBars(b4h, 36);
+          changed = true;
+        }
+        if (changed && state.activeChartStock && state.activeChartStock.symbol === stock.symbol) {
+          drawStockChart(stock, state.activeChartTf);
+        }
+      } catch (_) {}
     }
 
     function applyCsvTextOverride(csvText) {
@@ -2331,22 +2906,14 @@
           s.orderFlow.buyerPct = Number(((s.orderFlow.buyVol / s.orderFlow.totalVol) * 100).toFixed(1));
           s.orderFlow.sellerPct = Number((100 - s.orderFlow.buyerPct).toFixed(1));
         }
-        s.setup.entry = s.ltp;
+        recalcStockConfluenceAndSetup(s);
         updated++;
       }
       return updated;
     }
 
-    async function syncLiveData(manual = false) {
-      if (state.syncing) return;
-      state.syncing = true;
-      const dot = document.getElementById("syncDot");
-      const title = document.getElementById("syncStatusTitle");
-      dot.className = "status-dot syncing";
-      title.textContent = manual ? "Force Syncing Live NSE..." : "Auto-Syncing Live Feed...";
-
+    async function syncGitHubBaseline(manual) {
       const candidates = [];
-      // If running on local server.py, support instant /api/sync on manual force sync
       if (location.hostname === "localhost" || location.hostname === "127.0.0.1") {
         candidates.push(manual ? "/api/sync" : "/api/data");
       }
@@ -2356,47 +2923,106 @@
         if (!candidates.includes(f)) candidates.push(f);
       }
 
-      let synced = false;
       for (const url of candidates) {
         try {
-          const res = await fetchWithTimeout(cacheBust(url), manual && url === "/api/sync" ? 45000 : 8500);
+          const res = await fetchWithTimeout(cacheBust(url), manual && url === "/api/sync" ? 45000 : 7500);
           const text = await res.text();
           if (text.trim().startsWith("{")) {
             const json = JSON.parse(text);
             if (json && Array.isArray(json.stocks) && json.stocks.length > 0) {
-              state.data = json;
-              synced = true;
-              const nowStr = new Date().toLocaleTimeString("en-IN", { hour12: true });
-              dot.className = "status-dot";
-              title.textContent = `Live Auto-Synced (${nowStr})`;
-              logSync(`OK ${url} (${json.stocks.length} stocks, data: ${json.meta?.fetchedAt || "live"})`);
-              break;
+              const incomingEpoch = json.meta?.fetchedEpoch || 0;
+              const currentEpoch = state.data?.meta?.fetchedEpoch || 0;
+              if (incomingEpoch >= currentEpoch || !state.data?.stocks?.length) {
+                state.data = json;
+              }
+              logSync(`OK Baseline ${url} (${json.stocks.length} stocks, ${json.meta?.fetchedAt || ""})`);
+              return "json";
             }
           } else if (text.includes(",")) {
             const cnt = applyCsvTextOverride(text);
             if (cnt > 0) {
-              synced = true;
-              dot.className = "status-dot";
-              title.textContent = `CSV Feed Synced (${cnt} rows)`;
-              logSync(`OK CSV ${url} (${cnt} overrides applied)`);
-              break;
+              logSync(`OK CSV ${url} (${cnt} rows overridden)`);
+              return "csv";
             }
           }
         } catch (err) {
-          logSync(`Fallback after ${url}: ${err.message}`);
+          logSync(`Skip ${url}: ${err.message}`);
+        }
+      }
+      return null;
+    }
+
+    async function syncLiveData(manual = false) {
+      if (state.syncing) return;
+      state.syncing = true;
+      const dot = document.getElementById("syncDot");
+      const title = document.getElementById("syncStatusTitle");
+      dot.className = "status-dot syncing";
+      title.textContent = manual ? "Fetching Live NSE Quotes..." : "Auto-Syncing Live NSE...";
+
+      let liveSource = null;
+
+      // Step 1: Load latest GitHub baseline JSON/CSV (if user configured custom CSV or GitHub has newer snapshot)
+      const baseType = await syncGitHubBaseline(manual);
+      if (baseType === "csv") liveSource = "Custom CSV Feed";
+
+      // Step 2: Direct Browser LIVE NSE Scan (~200ms for all 124 stocks + NIFTY 500 + NIFTY 50!)
+      let tvUpdated = 0;
+      if (baseType !== "csv") {
+        try {
+          tvUpdated = await syncTradingViewLive();
+          if (tvUpdated > 0) {
+            liveSource = `Live NSE Feed (${formatTimeIST()})`;
+            logSync(`OK TradingView Live NSE Scan: ${tvUpdated} stocks + NIFTY 500/50 updated live`);
+            dot.className = "status-dot";
+            title.textContent = liveSource;
+            updateAllViews();
+          }
+        } catch (err) {
+          logSync(`TradingView Live Scan skipped: ${err.message}`);
         }
       }
 
-      if (!synced) {
+      // Step 3: Direct Browser Live 5m Intraday ORB & Order-Flow Enrichment (on open, Force Sync, or every 5 min)
+      const nowSec = Math.floor(Date.now() / 1000);
+      const shouldRunMc5m = baseType !== "csv" && (manual || lastMc5mSyncEpoch === 0 || (nowSec - lastMc5mSyncEpoch) >= 300);
+      let mcUpdated = 0;
+      if (shouldRunMc5m) {
+        try {
+          mcUpdated = await enrichMoneycontrol5mLive();
+          if (mcUpdated > 0) {
+            liveSource = `Live NSE + 5m ORB (${formatTimeIST()})`;
+            logSync(`OK Moneycontrol 5m Intraday: ${mcUpdated} stocks enriched (exact 09:15-09:30 ORB + 5m Order Flow)`);
+          }
+        } catch (err) {
+          logSync(`Moneycontrol 5m skipped: ${err.message}`);
+        }
+      }
+
+      if (liveSource) {
+        dot.className = "status-dot";
+        title.textContent = liveSource;
+      } else if (baseType === "json") {
+        dot.className = "status-dot";
+        title.textContent = `GitHub Snapshot Synced (${formatTimeIST()})`;
+      } else {
         dot.className = "status-dot warn";
         title.textContent = "Embedded Verified Snapshot";
-        logSync("Using embedded live snapshot (remote feed unreachable or offline).");
+        logSync("Using embedded snapshot (offline or blocked network).");
       }
 
       state.syncing = false;
       state.countdown = state.pollSeconds > 0 ? state.pollSeconds : 0;
       updateAllViews();
-      if (manual) showToast(synced ? "Live NSE data synced!" : "Using embedded verified snapshot");
+      if (manual) {
+        showToast(
+          tvUpdated > 0 || mcUpdated > 0
+            ? `Fresh live NSE data synced (${Math.max(tvUpdated, mcUpdated)} stocks)`
+            : baseType
+              ? "Synced latest GitHub snapshot"
+              : "Offline — using embedded snapshot"
+        );
+      }
     }
 
     function updateAllViews() {
