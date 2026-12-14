@@ -2,10 +2,10 @@ name: Auto-Update Nifty 500 MTF + 15m ORB Data
 
 on:
   schedule:
-    # Mon-Fri every 15 minutes during NSE market hours (09:30 to 15:15 IST = 04:00 to 09:45 UTC)
-    - cron: "*/15 4-9 * * 1-5"
-    # Market close & post-close EOD settlement (15:30, 15:45, 16:05 IST = 10:00, 10:15, 10:35 UTC)
-    - cron: "0,15,35 10 * * 1-5"
+    # Off-minute staggered slots (avoids GitHub top-of-hour cron congestion) during NSE market hours (09:37–15:23 IST)
+    - cron: "7,23,37,53 4-9 * * 1-5"
+    # Market close & post-close settlement (15:37 & 16:07 IST)
+    - cron: "7,37 10 * * 1-5"
   workflow_dispatch:
 
 permissions:

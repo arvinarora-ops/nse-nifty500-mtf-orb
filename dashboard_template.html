@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="description" content="Auto-updating Nifty 500 MTF (15m, 1H, 4H) + 15m ORB + EMA 9/21 + Volume Order Flow & Buyer/Seller % Trading Dashboard." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310b981'/%3E%3Cpath d='M6 22l7-7 4 4 9-9m0 0h-6m6 0v6' fill='none' stroke='%2304131c' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>NIFTY 500 MTF + 15m ORB • Live Order-Flow & EMA 9/21 Engine</title>
@@ -1542,10 +1545,16 @@
     const EMBEDDED_DATA = __EMBEDDED_MTF_ORB_DATA__;
 
     const DEFAULT_FEEDS = [
-      "https://raw.githubusercontent.com/arvinarora-ops/nse-nifty500-mtf-orb/main/mtf_orb_data.json",
+      "./mtf_orb_data.json",
       "https://arvinarora-ops.github.io/nse-nifty500-mtf-orb/mtf_orb_data.json",
-      "./mtf_orb_data.json"
+      "https://cdn.jsdelivr.net/gh/arvinarora-ops/nse-nifty500-mtf-orb@main/mtf_orb_data.json",
+      "https://raw.githubusercontent.com/arvinarora-ops/nse-nifty500-mtf-orb/main/mtf_orb_data.json"
     ];
+
+    const savedFeedUrl = localStorage.getItem("mtf_orb_feed_url");
+    const migratedFeedUrl = (!savedFeedUrl || savedFeedUrl.includes("raw.githubusercontent.com/arvinarora-ops/nse-nifty500-mtf-orb"))
+      ? DEFAULT_FEEDS[0]
+      : savedFeedUrl;
 
     const state = {
       data: EMBEDDED_DATA,
@@ -1560,11 +1569,12 @@
       capital: Number(localStorage.getItem("mtf_orb_cap") || 200000),
       riskPct: Number(localStorage.getItem("mtf_orb_risk") || 1.0),
       watchlist: new Set(JSON.parse(localStorage.getItem("mtf_orb_watch") || "[]")),
-      customFeedUrl: localStorage.getItem("mtf_orb_feed_url") || DEFAULT_FEEDS[0],
+      customFeedUrl: migratedFeedUrl,
       pollSeconds: Number(localStorage.getItem("mtf_orb_poll") || 60),
       countdown: 60,
       autoPaused: false,
       syncing: false,
+      lastSyncCompleteMs: 0,
       syncLogs: [],
       activeChartStock: null,
       activeChartTf: "m15"
@@ -2912,30 +2922,45 @@
       return updated;
     }
 
+    async function fetchMcIndexLatest(mcIdxSym) {
+      const to = Math.floor(Date.now() / 1000);
+      const from = to - 5 * 86400;
+      const url = `https://priceapi.moneycontrol.com/techCharts/indianMarket/index/history?symbol=${encodeURIComponent(mcIdxSym)}&resolution=1D&from=${from}&to=${to}&countback=5&currencyCode=INR`;
+      const res = await fetchWithTimeout(url, 6000);
+      const d = await res.json();
+      if (!d || d.s !== "ok" || !Array.isArray(d.c) || !d.c.length) return null;
+      const price = Number(d.c[d.c.length - 1]);
+      const prev = d.c.length >= 2 ? Number(d.c[d.c.length - 2]) : Number(d.o[d.o.length - 1] || price);
+      const chgPct = prev > 0 ? ((price - prev) / prev) * 100 : 0;
+      return { price: Number(price.toFixed(2)), chgPct: Number(chgPct.toFixed(2)) };
+    }
+
     async function syncGitHubBaseline(manual) {
       const candidates = [];
       if (location.hostname === "localhost" || location.hostname === "127.0.0.1") {
         candidates.push(manual ? "/api/sync" : "/api/data");
       }
       const primary = normalizeFeedUrl(state.customFeedUrl);
-      if (primary) candidates.push(primary);
+      if (primary && !primary.includes("raw.githubusercontent.com")) candidates.push(primary);
       for (const f of DEFAULT_FEEDS) {
         if (!candidates.includes(f)) candidates.push(f);
       }
+      if (primary && !candidates.includes(primary)) candidates.push(primary);
 
       for (const url of candidates) {
         try {
-          const res = await fetchWithTimeout(cacheBust(url), manual && url === "/api/sync" ? 45000 : 7500);
+          const timeoutMs = (manual && url === "/api/sync") ? 45000 : (url.includes("raw.githubusercontent.com") ? 3000 : 4000);
+          const res = await fetchWithTimeout(cacheBust(url), timeoutMs);
           const text = await res.text();
           if (text.trim().startsWith("{")) {
             const json = JSON.parse(text);
             if (json && Array.isArray(json.stocks) && json.stocks.length > 0) {
               const incomingEpoch = json.meta?.fetchedEpoch || 0;
               const currentEpoch = state.data?.meta?.fetchedEpoch || 0;
-              if (incomingEpoch >= currentEpoch || !state.data?.stocks?.length) {
+              if (incomingEpoch > currentEpoch || !state.data?.stocks?.length) {
                 state.data = json;
               }
-              logSync(`OK Baseline ${url} (${json.stocks.length} stocks, ${json.meta?.fetchedAt || ""})`);
+              logSync(`OK Baseline ${url} (${json.stocks.length} stocks)`);
               return "json";
             }
           } else if (text.includes(",")) {
@@ -2961,34 +2986,52 @@
       title.textContent = manual ? "Fetching Live NSE Quotes..." : "Auto-Syncing Live NSE...";
 
       let liveSource = null;
-
-      // Step 1: Load latest GitHub baseline JSON/CSV (if user configured custom CSV or GitHub has newer snapshot)
-      const baseType = await syncGitHubBaseline(manual);
-      if (baseType === "csv") liveSource = "Custom CSV Feed";
-
-      // Step 2: Direct Browser LIVE NSE Scan (~200ms for all 124 stocks + NIFTY 500 + NIFTY 50!)
       let tvUpdated = 0;
-      if (baseType !== "csv") {
-        try {
-          tvUpdated = await syncTradingViewLive();
-          if (tvUpdated > 0) {
-            liveSource = `Live NSE Feed (${formatTimeIST()})`;
-            logSync(`OK TradingView Live NSE Scan: ${tvUpdated} stocks + NIFTY 500/50 updated live`);
-            dot.className = "status-dot";
-            title.textContent = liveSource;
-            updateAllViews();
-          }
-        } catch (err) {
-          logSync(`TradingView Live Scan skipped: ${err.message}`);
+      let mcUpdated = 0;
+      let baseType = null;
+
+      const isCustomCsv = state.customFeedUrl && !state.customFeedUrl.endsWith(".json") && state.customFeedUrl !== DEFAULT_FEEDS[0];
+
+      // Step 1 (0ms delay!): Run Direct Browser TradingView Live NSE Scan FIRST in parallel with fast same-origin baseline
+      const [tvRes, baseRes] = await Promise.allSettled([
+        isCustomCsv ? Promise.resolve(0) : syncTradingViewLive(),
+        syncGitHubBaseline(manual)
+      ]);
+
+      if (baseRes.status === "fulfilled") baseType = baseRes.value;
+      if (baseType === "csv") {
+        liveSource = `Custom CSV Feed (${formatTimeIST()})`;
+      } else {
+        if (tvRes.status === "fulfilled" && tvRes.value > 0) {
+          tvUpdated = tvRes.value;
+        } else if (tvRes.status === "rejected") {
+          logSync(`TradingView Live Scan skipped: ${tvRes.reason?.message || tvRes.reason}`);
+        }
+        // If baseline arrived after TV and replaced state.data with newer snapshot, re-apply live TV ticks cleanly
+        if (tvUpdated === 0 && baseType === "json") {
+          try { tvUpdated = await syncTradingViewLive(); } catch (_) {}
+        }
+        if (tvUpdated > 0) {
+          liveSource = `Live NSE Feed (${formatTimeIST()})`;
+          logSync(`OK TradingView Live NSE Scan: ${tvUpdated} stocks + NIFTY 500/50 updated live`);
+          dot.className = "status-dot";
+          title.textContent = liveSource;
+          updateAllViews();
         }
       }
 
-      // Step 3: Direct Browser Live 5m Intraday ORB & Order-Flow Enrichment (on open, Force Sync, or every 5 min)
+      // Step 2: Direct Browser Moneycontrol Live 5m Intraday ORB & Order-Flow (Indian Akamai CDN, ACAO: *)
       const nowSec = Math.floor(Date.now() / 1000);
-      const shouldRunMc5m = baseType !== "csv" && (manual || lastMc5mSyncEpoch === 0 || (nowSec - lastMc5mSyncEpoch) >= 300);
-      let mcUpdated = 0;
+      const shouldRunMc5m = baseType !== "csv" && (manual || tvUpdated === 0 || lastMc5mSyncEpoch === 0 || (nowSec - lastMc5mSyncEpoch) >= 180);
       if (shouldRunMc5m) {
         try {
+          if (tvUpdated === 0) {
+            const n50Live = await fetchMcIndexLatest("in;NSX").catch(() => null);
+            if (n50Live) {
+              state.data.indices.nifty50.price = n50Live.price;
+              state.data.indices.nifty50.chgPct = n50Live.chgPct;
+            }
+          }
           mcUpdated = await enrichMoneycontrol5mLive();
           if (mcUpdated > 0) {
             liveSource = `Live NSE + 5m ORB (${formatTimeIST()})`;
@@ -3004,14 +3047,15 @@
         title.textContent = liveSource;
       } else if (baseType === "json") {
         dot.className = "status-dot";
-        title.textContent = `GitHub Snapshot Synced (${formatTimeIST()})`;
+        title.textContent = `Snapshot Synced (${formatTimeIST()})`;
       } else {
         dot.className = "status-dot warn";
-        title.textContent = "Embedded Verified Snapshot";
+        title.textContent = "Embedded Snapshot (Check Network)";
         logSync("Using embedded snapshot (offline or blocked network).");
       }
 
       state.syncing = false;
+      state.lastSyncCompleteMs = Date.now();
       state.countdown = state.pollSeconds > 0 ? state.pollSeconds : 0;
       updateAllViews();
       if (manual) {
@@ -3019,8 +3063,8 @@
           tvUpdated > 0 || mcUpdated > 0
             ? `Fresh live NSE data synced (${Math.max(tvUpdated, mcUpdated)} stocks)`
             : baseType
-              ? "Synced latest GitHub snapshot"
-              : "Offline — using embedded snapshot"
+              ? "Synced latest snapshot"
+              : "Network blocked — showing embedded snapshot"
         );
       }
     }
@@ -3294,12 +3338,20 @@
         navigator.clipboard.writeText(f).then(() => showToast("Copied Google Sheets formula"));
       });
 
-      // Refresh automatically when tab regains focus
+      // Refresh automatically when tab regains focus, wakes from Safari/iPad bfcache, or reconnects
+      const triggerResumeSync = () => {
+        if (state.autoPaused || state.pollSeconds <= 0 || state.syncing) return;
+        if (Date.now() - (state.lastSyncCompleteMs || 0) < 10000) return;
+        syncLiveData(false);
+      };
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && !state.autoPaused && state.pollSeconds > 0) {
-          syncLiveData(false);
-        }
+        if (!document.hidden) triggerResumeSync();
       });
+      window.addEventListener("pageshow", (e) => {
+        if (e.persisted) syncLiveData(false);
+      });
+      window.addEventListener("focus", triggerResumeSync);
+      window.addEventListener("online", () => syncLiveData(false));
 
       // Live 1-second auto-refresh countdown timer
       setInterval(() => {
